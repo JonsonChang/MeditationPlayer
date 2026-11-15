@@ -77,6 +77,25 @@ data class WaveformViewport(
         )
     }
 
+    /**
+     * 將視窗平移至以 [originalMs] 置中（保持目前 [spanMs] 不變，並夾緊於 `0..(durationMs - spanMs)`）。
+     *
+     * 未處於放大狀態時維持原視窗不變。
+     */
+    fun centeredAt(originalMs: Long): WaveformViewport {
+        if (!isZoomed) return this
+        val currentSpan = spanMs
+        val maxStart = (durationMs - currentSpan).coerceAtLeast(0L)
+        val targetCenter = originalMs.coerceIn(0L, durationMs)
+        val newStart = (targetCenter - currentSpan / 2L).coerceIn(0L, maxStart)
+        if (newStart == startMs) return this
+        return WaveformViewport(
+            durationMs = durationMs,
+            startMs = newStart,
+            endMs = newStart + currentSpan,
+        )
+    }
+
     /** 將視窗內的水平比例（0..1）換算回 Original Timeline 的毫秒數。 */
     fun xFractionToOriginalMs(xFraction: Float): Long {
         if (durationMs <= 0L || spanMs <= 0L || !xFraction.isFinite()) return startMs.coerceAtLeast(0L)

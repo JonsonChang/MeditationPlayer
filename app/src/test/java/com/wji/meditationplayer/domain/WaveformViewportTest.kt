@@ -142,4 +142,67 @@ class WaveformViewportTest {
         assertFalse(viewport.contains(29_999L))
         assertFalse(viewport.contains(70_001L))
     }
+
+    @Test
+    fun `contains checks inclusive viewport bounds and rejects empty viewport`() {
+        val viewport = WaveformViewport(durationMs = 120_000L, startMs = 20_000L, endMs = 50_000L)
+
+        // 起點與終點（含端點）
+        assertTrue(20_000L in viewport)
+        assertTrue(35_000L in viewport)
+        assertTrue(50_000L in viewport)
+
+        // 視窗外左側與右側
+        assertFalse(-1L in viewport)
+        assertFalse(0L in viewport)
+        assertFalse(19_999L in viewport)
+        assertFalse(50_001L in viewport)
+        assertFalse(120_000L in viewport)
+        assertFalse(120_001L in viewport)
+
+        // 空音檔視窗不應包含任何時間點
+        val empty = WaveformViewport.overview(0L)
+        assertFalse(0L in empty)
+    }
+
+    @Test
+    fun `centeredAt centers zoomed viewport around target while preserving span and clamping bounds`() {
+        val zoomed = WaveformViewport(durationMs = 120_000L, startMs = 10_000L, endMs = 30_000L)
+
+        // 正常置中（spanMs = 20_000L，目標 75_000L → [65_000L, 85_000L]）
+        val centered = zoomed.centeredAt(75_000L)
+        assertEquals(65_000L, centered.startMs)
+        assertEquals(85_000L, centered.endMs)
+        assertEquals(20_000L, centered.spanMs)
+        assertTrue(75_000L in centered)
+
+        // 靠近開頭夾緊於 0
+        val nearStart = zoomed.centeredAt(4_000L)
+        assertEquals(0L, nearStart.startMs)
+        assertEquals(20_000L, nearStart.endMs)
+        assertEquals(20_000L, nearStart.spanMs)
+        assertTrue(4_000L in nearStart)
+        assertEquals(nearStart, zoomed.centeredAt(0L))
+        assertEquals(nearStart, zoomed.centeredAt(-5_000L))
+
+        // 靠近結尾夾緊於 durationMs - spanMs
+        val nearEnd = zoomed.centeredAt(116_000L)
+        assertEquals(100_000L, nearEnd.startMs)
+        assertEquals(120_000L, nearEnd.endMs)
+        assertEquals(20_000L, nearEnd.spanMs)
+        assertTrue(116_000L in nearEnd)
+        assertEquals(nearEnd, zoomed.centeredAt(120_000L))
+        assertEquals(nearEnd, zoomed.centeredAt(150_000L))
+
+        // 已位於該中心點時維持相同視窗
+        assertEquals(centered, centered.centeredAt(75_000L))
+
+        // 未放大（1x）或不可縮放時維持不變
+        val overview = WaveformViewport.overview(120_000L)
+        assertEquals(overview, overview.centeredAt(60_000L))
+        val shortTrack = WaveformViewport.overview(5_000L)
+        assertEquals(shortTrack, shortTrack.centeredAt(2_500L))
+        val empty = WaveformViewport.overview(0L)
+        assertEquals(empty, empty.centeredAt(0L))
+    }
 }
