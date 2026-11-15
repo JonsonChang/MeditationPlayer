@@ -1,10 +1,14 @@
 package com.wji.meditationplayer.ui.player
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -12,22 +16,26 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import com.wji.meditationplayer.domain.Gap
+import com.wji.meditationplayer.domain.WaveformViewport
+import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.roundToLong
 
 /**
  * 波形圖。刻意畫在**原始時間軸**上，不按插入後的比例。
  *
  * 若按插入後比例，30 分鐘的音檔插入 50 分鐘靜默後音訊只會佔畫面 37% 寬，
- * 拖放插入點會變得幾乎不能用。插入後的真實比例交給 TotalTimelineBar 呈現。
+ * 拖放編輯插入點會變得幾乎不能用。插入後的真實比例交給 TotalTimelineBar 呈現。
  */
 @Composable
 fun WaveformCanvas(
     peaks: ShortArray?,
-    durationMs: Long,
+    viewport: WaveformViewport,
     gaps: List<Gap>,
     originalPositionMs: Long,
     onSeekOriginal: (Long) -> Unit,
+    onZoom: (scaleDelta: Float, anchorRatio: Float) -> Unit,
+    onZoomEnd: () -> Unit,
+    onPan: (deltaMs: Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val waveColor = MaterialTheme.colorScheme.secondary
@@ -35,19 +43,110 @@ fun WaveformCanvas(
     val markerColor = MaterialTheme.colorScheme.primary
     val disabledMarkerColor = waveColor.copy(alpha = 0.35f)
 
+    // 避免手勢進行中因 viewport 更新導致 pointerInput 重啟而中斷。
+    val currentViewport by rememberUpdatedState(viewport)
+    val currentOnSeekOriginal by rememberUpdatedState(onSeekOriginal)
+    val currentOnZoom by rememberUpdatedState(onZoom)
+    val currentOnZoomEnd by rememberUpdatedState(onZoomEnd)
+    val currentOnPan by rememberUpdatedState(onPan)
+
     Canvas(
-        modifier = modifier.pointerInput(durationMs) {
-            fun seek(x: Float) {
-                if (durationMs <= 0L || size.width <= 0) return
-                val ratio = (x / size.width).coerceIn(0f, 1f)
-                onSeekOriginal((ratio * durationMs).roundToLong())
-            }
-            detectTapGestures { offset -> seek(offset.x) }
-        }.pointerInput(durationMs) {
-            detectDragGestures { change, _ ->
-                if (durationMs > 0L && size.width > 0) {
-                    val ratio = (change.position.x / size.width).coerceIn(0f, 1f)
-                    onSeekOriginal((ratio * durationMs).roundToLong())
+        modifier = modifier.pointerInput(Unit) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val touchSlop = viewConfiguration.touchSlop
+                var wasMultiTouch = false
+                var lockedHorizontal = false
+                var lockedVertical = false
+                var panAccumulatorMs = 0.0
+                var lastSinglePosition = down.position
+                val downPosition = down.position
+                val activePointerId = down.id
+
+                fun seekAt(positionX: Float) {
+                    if (size.width <= 0 || currentViewport.durationMs <= 0L) return
+                    val ratio = (positionX / size.width).coerceIn(0f, 1f)
+                    currentOnSeekOriginal(currentViewport.xFractionToOriginalMs(ratio))
+                }
+
+                fun handleHorizontalMove(dx: Float, positionX: Float) {
+                    if (size.width <= 0 || currentViewport.durationMs <= 0L) return
+                    if (currentViewport.isZoomed) {
+                        panAccumulatorMs += (-dx.toDouble() / size.width.toDouble()) * currentViewport.spanMs
+                        val deltaMs = panAccumulatorMs.toLong()
+                        if (deltaMs != 0L) {
+                            panAccumulatorMs -= deltaMs
+                            currentOnPan(deltaMs)
+                        }
+                    } else {
+                        seekAt(positionX)
+                    }
+                }
+
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val pressed = event.changes.filter { it.pressed }
+
+                    if (pressed.isEmpty()) {
+                        if (wasMultiTouch) {
+                            currentOnZoomEnd()
+                        } else if (!lockedHorizontal && !lockedVertical) {
+                            // 不綁定雙擊重置，單指點擊立即依目前視窗比例跳轉試聽。
+                            val upChange = event.changes.firstOrNull { it.id == activePointerId }
+                            if (upChange != null && !upChange.isConsumed) {
+                                upChange.consume()
+                                seekAt(upChange.position.x)
+                            }
+                        }
+                        break
+                    }
+
+                    if (pressed.size >= 2 && !lockedVertical) {
+                        wasMultiTouch = true
+                        val zoomChange = event.calculateZoom()
+                        val centroid = event.calculateCentroid(useCurrent = true)
+                        event.changes.forEach { it.consume() }
+                        if (currentViewport.canZoom && zoomChange.isFinite() && zoomChange != 1f && size.width > 0) {
+                            val anchorRatio = (centroid.x / size.width).coerceIn(0f, 1f)
+                            currentOnZoom(zoomChange, anchorRatio)
+                        }
+                        continue
+                    }
+
+                    // 雙指縮放放開其中一指後，剩餘單指不應意外觸發平移或點擊跳轉。
+                    if (wasMultiTouch) {
+                        event.changes.forEach { it.consume() }
+                        continue
+                    }
+
+                    val change = event.changes.firstOrNull { it.id == activePointerId } ?: pressed.first()
+                    if (change.isConsumed) {
+                        lockedVertical = true
+                        continue
+                    }
+
+                    if (!lockedHorizontal && !lockedVertical) {
+                        val totalDx = change.position.x - downPosition.x
+                        val totalDy = change.position.y - downPosition.y
+                        if (totalDx * totalDx + totalDy * totalDy > touchSlop * touchSlop) {
+                            if (abs(totalDx) >= abs(totalDy)) {
+                                lockedHorizontal = true
+                                lastSinglePosition = change.position
+                                change.consume()
+                                handleHorizontalMove(totalDx, change.position.x)
+                            } else {
+                                lockedVertical = true
+                            }
+                        }
+                        continue
+                    }
+
+                    if (lockedHorizontal) {
+                        change.consume()
+                        val dx = change.position.x - lastSinglePosition.x
+                        lastSinglePosition = change.position
+                        handleHorizontalMove(dx, change.position.x)
+                    }
                 }
             }
         },
@@ -55,22 +154,25 @@ fun WaveformCanvas(
         val width = size.width
         val height = size.height
         val middle = height / 2f
-        val playedRatio = if (durationMs > 0L) {
-            (originalPositionMs.toFloat() / durationMs).coerceIn(0f, 1f)
+        val playedRatio = if (viewport.durationMs > 0L) {
+            viewport.originalMsToXFraction(originalPositionMs)
         } else {
             0f
         }
 
-        if (peaks != null && peaks.isNotEmpty()) {
+        if (peaks != null && peaks.isNotEmpty() && viewport.durationMs > 0L) {
             val barWidth = 2.dp.toPx()
             val step = max(barWidth + 1.dp.toPx(), 1f)
             var x = 0f
             while (x < width) {
-                val bucket = ((x / width) * peaks.size).toInt().coerceIn(0, peaks.size - 1)
+                val xRatio = (x / width).coerceIn(0f, 1f)
+                val originalMs = viewport.xFractionToOriginalMs(xRatio)
+                val overviewRatio = (originalMs.toFloat() / viewport.durationMs.toFloat()).coerceIn(0f, 1f)
+                val bucket = (overviewRatio * peaks.size).toInt().coerceIn(0, peaks.size - 1)
                 val magnitude = peaks[bucket].toFloat() / Short.MAX_VALUE
                 val barHeight = max(magnitude * middle, 1f)
                 drawLine(
-                    color = if (x / width <= playedRatio) playedColor else waveColor,
+                    color = if (xRatio <= playedRatio) playedColor else waveColor,
                     start = Offset(x, middle - barHeight),
                     end = Offset(x, middle + barHeight),
                     strokeWidth = barWidth,
@@ -87,25 +189,29 @@ fun WaveformCanvas(
             )
         }
 
-        // 插入點標記
-        if (durationMs > 0L) {
+        // 僅繪製落於目前 Waveform Viewport 內的插入點標記
+        if (viewport.durationMs > 0L) {
             gaps.forEach { gap ->
-                val ratio = (gap.atMs.toFloat() / durationMs).coerceIn(0f, 1f)
-                drawLine(
-                    color = if (gap.enabled) markerColor else disabledMarkerColor,
-                    start = Offset(ratio * width, 0f),
-                    end = Offset(ratio * width, height),
-                    strokeWidth = 2.dp.toPx(),
-                )
+                if (gap.atMs in viewport) {
+                    val ratio = viewport.originalMsToXFraction(gap.atMs)
+                    drawLine(
+                        color = if (gap.enabled) markerColor else disabledMarkerColor,
+                        start = Offset(ratio * width, 0f),
+                        end = Offset(ratio * width, height),
+                        strokeWidth = 2.dp.toPx(),
+                    )
+                }
             }
         }
 
-        // 播放位置
-        drawLine(
-            color = Color.White,
-            start = Offset(playedRatio * width, 0f),
-            end = Offset(playedRatio * width, height),
-            strokeWidth = 1.5.dp.toPx(),
-        )
+        // 播放位置線（僅在落於視窗內時繪製）
+        if (viewport.durationMs > 0L && originalPositionMs in viewport) {
+            drawLine(
+                color = Color.White,
+                start = Offset(playedRatio * width, 0f),
+                end = Offset(playedRatio * width, height),
+                strokeWidth = 1.5.dp.toPx(),
+            )
+        }
     }
 }
