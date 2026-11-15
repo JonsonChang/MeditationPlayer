@@ -252,18 +252,39 @@ class PlayerViewModel(
         } else {
             current.viewport
         }
-        _state.value = current.copy(
-            positionMs = effectiveMs ?: current.positionMs,
-            viewport = nextViewport,
-        )
+        applyProgrammaticViewportJump(nextViewport, updatedPositionMs = effectiveMs)
     }
 
     /** 將 Waveform Viewport 平移至以目前播放位置置中（未放大時維持不變）。 */
     fun centerViewportOnPlayback() {
         val current = _state.value
+        applyProgrammaticViewportJump(current.viewport.centeredAt(current.originalPositionMs))
+    }
+
+    /** 套用由按鈕或清單觸發的視窗移動，同步切換記憶體快取並排程局部高解析重解。 */
+    private fun applyProgrammaticViewportJump(
+        nextViewport: WaveformViewport,
+        updatedPositionMs: Long? = null,
+    ) {
+        val current = _state.value
+        val viewportChanged = nextViewport != current.viewport
+        if (viewportChanged) {
+            isWaveformGestureActive = false
+            cancelViewportDecode()
+        }
+        val bestCached = if (viewportChanged && current.track != null && nextViewport.isZoomed) {
+            waveforms.findBestCachedSegment(current.track.fileKey, nextViewport.startMs, nextViewport.endMs)
+        } else {
+            current.viewportWaveform
+        }
         _state.value = current.copy(
-            viewport = current.viewport.centeredAt(current.originalPositionMs),
+            positionMs = updatedPositionMs ?: current.positionMs,
+            viewport = nextViewport,
+            viewportWaveform = bestCached,
         )
+        if (viewportChanged && nextViewport.isZoomed) {
+            scheduleViewportDecode()
+        }
     }
 
     fun zoomWaveform(scaleDelta: Float, anchorRatio: Float) {
