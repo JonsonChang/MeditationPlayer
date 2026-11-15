@@ -42,6 +42,8 @@ data class PlayerUiState(
     val totalDurationMs: Long get() = timeline?.totalDurationMs ?: 0L
     val originalPositionMs: Long get() = timeline?.toOriginal(positionMs) ?: 0L
     val silenceRemainingMs: Long? get() = timeline?.silenceRemainingMs(positionMs)
+    val isPlaybackOutOfViewport: Boolean
+        get() = timeline != null && viewport.isZoomed && originalPositionMs !in viewport
 }
 
 @UnstableApi
@@ -203,8 +205,44 @@ class PlayerViewModel(
     }
 
     fun seekToOriginal(originalMs: Long) {
-        val timeline = _state.value.timeline ?: return
-        connection.controller?.seekTo(timeline.toEffective(originalMs))
+        val current = _state.value
+        val timeline = current.timeline ?: return
+        val controller = connection.controller ?: return
+        val effectiveMs = timeline.toEffective(originalMs)
+        controller.seekTo(effectiveMs)
+        _state.value = current.copy(positionMs = effectiveMs)
+    }
+
+    /**
+     * 跳轉至指定 Gap；若處於放大狀態且該 Gap 位於目前視窗之外，
+     * 同時將 Waveform Viewport 平移並以該 Gap 位置置中。
+     */
+    fun seekToGap(gap: Gap) {
+        val current = _state.value
+        val timeline = current.timeline
+        val controller = connection.controller
+        val effectiveMs = if (timeline != null && controller != null) {
+            timeline.toEffective(gap.atMs).also { controller.seekTo(it) }
+        } else {
+            null
+        }
+        val nextViewport = if (current.viewport.isZoomed && gap.atMs !in current.viewport) {
+            current.viewport.centeredAt(gap.atMs)
+        } else {
+            current.viewport
+        }
+        _state.value = current.copy(
+            positionMs = effectiveMs ?: current.positionMs,
+            viewport = nextViewport,
+        )
+    }
+
+    /** 將 Waveform Viewport 平移至以目前播放位置置中（未放大時維持不變）。 */
+    fun centerViewportOnPlayback() {
+        val current = _state.value
+        _state.value = current.copy(
+            viewport = current.viewport.centeredAt(current.originalPositionMs),
+        )
     }
 
     fun zoomWaveform(scaleDelta: Float, anchorRatio: Float) {

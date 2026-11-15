@@ -121,6 +121,8 @@ fun PlayerScreen(
             // 置於波形下方，避免進入放大狀態時上方出現元件導致手勢進行中的波形向下跳動。
             WaveformViewportHeader(
                 viewport = state.viewport,
+                isPlaybackOutOfViewport = state.isPlaybackOutOfViewport,
+                onCenterPlayback = viewModel::centerViewportOnPlayback,
                 onResetZoom = viewModel::resetWaveformZoom,
             )
         }
@@ -252,7 +254,7 @@ fun PlayerScreen(
             GapRow(
                 gap = gap,
                 onToggle = { enabled -> viewModel.setGapEnabled(gap, enabled) },
-                onSeek = { viewModel.seekToOriginal(gap.atMs) },
+                onSeek = { viewModel.seekToGap(gap) },
                 onRemove = { viewModel.removeGap(gap) },
             )
         }

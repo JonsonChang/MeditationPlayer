@@ -2,9 +2,11 @@ package com.wji.meditationplayer.ui.player
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -26,33 +28,53 @@ import java.util.Locale
 import kotlin.math.max
 
 /**
- * 放大檢視時顯示目前 Waveform Viewport 的起訖時間、縮放倍率與「回到全覽（1x）」按鈕。
+ * 放大檢視時顯示目前 Waveform Viewport 的起訖時間、縮放倍率與「回到全覽（1x）」按鈕；
+ * 當播放位置線移出目前視窗外時，另外顯示「回到目前播放位置」快捷按鈕。
  */
 @Composable
 fun WaveformViewportHeader(
     viewport: WaveformViewport,
+    isPlaybackOutOfViewport: Boolean,
+    onCenterPlayback: () -> Unit,
     onResetZoom: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val zoomLabel = String.format(Locale.US, "%.1fx", viewport.zoomFactor)
-    Row(
+    Column(
         modifier = modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text(
-            text = "${formatDuration(viewport.startMs)} – ${formatDuration(viewport.endMs)} · $zoomLabel",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
-        OutlinedButton(
-            onClick = onResetZoom,
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "回到全覽（1x）",
-                style = MaterialTheme.typography.labelMedium,
+                text = "${formatDuration(viewport.startMs)} – ${formatDuration(viewport.endMs)} · $zoomLabel",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
             )
+            OutlinedButton(
+                onClick = onResetZoom,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = "回到全覽（1x）",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+        }
+        if (isPlaybackOutOfViewport) {
+            FilledTonalButton(
+                onClick = onCenterPlayback,
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = "回到目前播放位置",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
         }
     }
 }
