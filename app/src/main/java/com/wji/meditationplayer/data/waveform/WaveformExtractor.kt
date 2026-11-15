@@ -60,15 +60,23 @@ object WaveformExtractor {
     private const val MAX_STALLS = 12
 
     /**
+     * 解碼指定時間區間 `[startMs, endMs]`（預設為整首音檔 `0L..durationMs`）的振幅峰值陣列。
+     *
      * @param onProgress 回報 0..1 的進度與**目前已填部分的複本**，讓 UI 能邊解碼邊畫。
      */
     suspend fun extract(
         context: Context,
         uri: Uri,
         durationMs: Long,
+        startMs: Long = 0L,
+        endMs: Long = durationMs,
         onProgress: (Float, ShortArray) -> Unit,
     ): ShortArray? = withContext(Dispatchers.IO) {
         if (durationMs <= 0L) return@withContext null
+        val clampedStartMs = startMs.coerceIn(0L, durationMs)
+        val clampedEndMs = endMs.coerceIn(clampedStartMs, durationMs)
+        val rangeDurationMs = clampedEndMs - clampedStartMs
+        if (rangeDurationMs <= 0L) return@withContext null
 
         val startedAt = System.nanoTime()
         val extractor = MediaExtractor()
@@ -93,19 +101,30 @@ object WaveformExtractor {
             }
             codec = decoder
 
-            val durationUs = durationMs * 1000L
-            val sampled = BUCKETS * WINDOW_US < durationUs
+            val rangeStartUs = clampedStartMs * 1000L
+            val rangeEndUs = clampedEndMs * 1000L
+            val rangeDurationUs = rangeEndUs - rangeStartUs
+            val sampled = BUCKETS * WINDOW_US < rangeDurationUs
             val peaks = if (sampled) {
-                extractSampled(decoder, extractor, durationUs, onProgress)
+                extractSampled(decoder, extractor, rangeStartUs, rangeEndUs, onProgress)
             } else {
-                extractSequential(decoder, extractor, durationMs, sampleRate, channelCount, onProgress)
+                extractSequential(
+                    decoder = decoder,
+                    extractor = extractor,
+                    durationMs = durationMs,
+                    rangeStartMs = clampedStartMs,
+                    rangeEndMs = clampedEndMs,
+                    sampleRate = sampleRate,
+                    channelCount = channelCount,
+                    onProgress = onProgress,
+                )
             } ?: return@withContext null
 
             Log.i(
                 TAG,
                 "擷取完成: ${(System.nanoTime() - startedAt) / 1_000_000}ms " +
-                    "(${if (sampled) "抽樣" else "循序"}, ${durationMs / 1000}s, $mime, " +
-                    "${sampleRate}Hz, ${channelCount}ch)",
+                    "(${if (sampled) "抽樣" else "循序"}, ${clampedStartMs / 1000}s..${clampedEndMs / 1000}s / ${durationMs / 1000}s, " +
+                    "$mime, ${sampleRate}Hz, ${channelCount}ch)",
             )
             onProgress(1f, peaks.copyOf())
             peaks
@@ -119,26 +138,29 @@ object WaveformExtractor {
     }
 
     /**
-     * 抽樣模式：每個 bucket seek 過去解一小段連續視窗。
-     * 成本與檔長無關，只跟 [BUCKETS] 成正比。
+     * 抽樣模式：在 `[rangeStartUs, rangeEndUs]` 內為每個 bucket seek 過去解一小段連續視窗。
+     * 成本與區間長度無關，只跟 [BUCKETS] 成正比。
      */
     private suspend fun extractSampled(
         decoder: MediaCodec,
         extractor: MediaExtractor,
-        durationUs: Long,
+        rangeStartUs: Long,
+        rangeEndUs: Long,
         onProgress: (Float, ShortArray) -> Unit,
     ): ShortArray? {
         val peaks = ShortArray(BUCKETS)
         val scanner = PeakScanner()
         val info = MediaCodec.BufferInfo()
         val scratch = Drained()
+        val rangeDurationUs = rangeEndUs - rangeStartUs
         var isFloat = false
 
         for (bucket in 0 until BUCKETS) {
             if (!currentCoroutineContext().isActive) return null
 
+            val targetUs = rangeStartUs + bucket.toLong() * rangeDurationUs / BUCKETS
             extractor.seekTo(
-                bucket.toLong() * durationUs / BUCKETS,
+                targetUs,
                 MediaExtractor.SEEK_TO_CLOSEST_SYNC,
             )
             decoder.flush()
@@ -252,7 +274,10 @@ object WaveformExtractor {
     }
 
     /**
-     * 循序模式：短檔直接解完，精度完全無損。
+     * 循序模式：短檔或局部短區間直接解完，精度完全無損。
+     *
+     * 若 [rangeStartMs] > 0，會先 seek 至前一個同步點再丟棄起點之前的 pre-roll 樣本，
+     * 避免從檔案開頭整首重解；達到 [rangeEndMs] 即提早結束。
      *
      * 迴圈刻意「一次盡量餵滿輸入、一次盡量排空輸出」，讓多個緩衝同時在管線裡跑；
      * 若改成餵一個等一個，每個 frame 都要付一次完整 codec 往返。
@@ -261,11 +286,17 @@ object WaveformExtractor {
         decoder: MediaCodec,
         extractor: MediaExtractor,
         durationMs: Long,
+        rangeStartMs: Long,
+        rangeEndMs: Long,
         sampleRate: Int,
         channelCount: Int,
         onProgress: (Float, ShortArray) -> Unit,
     ): ShortArray? {
-        val totalFrames = max(1L, durationMs * sampleRate / 1000L)
+        val rangeDurationMs = rangeEndMs - rangeStartMs
+        val rangeStartUs = rangeStartMs * 1000L
+        val rangeEndUs = rangeEndMs * 1000L
+        val hasEndLimit = rangeEndMs < durationMs
+        val totalFrames = max(1L, rangeDurationMs * sampleRate / 1000L)
         val accumulator = PeakAccumulator(totalFrames, BUCKETS, channelCount)
         val info = MediaCodec.BufferInfo()
         val scratch = Drained()
@@ -273,6 +304,11 @@ object WaveformExtractor {
         var inputDone = false
         var outputDone = false
         var lastReported = -1
+        var stalls = 0
+
+        if (rangeStartUs > 0L) {
+            extractor.seekTo(rangeStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        }
 
         while (!outputDone) {
             if (!currentCoroutineContext().isActive) return null
@@ -281,16 +317,24 @@ object WaveformExtractor {
             while (!inputDone) {
                 val inIndex = decoder.dequeueInputBuffer(0)
                 if (inIndex < 0) break
-                val buffer = decoder.getInputBuffer(inIndex)
-                val size = if (buffer == null) -1 else extractor.readSampleData(buffer, 0)
-                if (size < 0) {
+                val sampleTimeUs = extractor.sampleTime
+                if (hasEndLimit && sampleTimeUs >= rangeEndUs) {
                     decoder.queueInputBuffer(
                         inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM,
                     )
                     inputDone = true
                 } else {
-                    decoder.queueInputBuffer(inIndex, 0, size, extractor.sampleTime, 0)
-                    extractor.advance()
+                    val buffer = decoder.getInputBuffer(inIndex)
+                    val size = if (buffer == null) -1 else extractor.readSampleData(buffer, 0)
+                    if (size < 0) {
+                        decoder.queueInputBuffer(
+                            inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                        )
+                        inputDone = true
+                    } else {
+                        decoder.queueInputBuffer(inIndex, 0, size, sampleTimeUs, 0)
+                        extractor.advance()
+                    }
                 }
                 progressed = true
             }
@@ -302,22 +346,63 @@ object WaveformExtractor {
                 drained.isFloatUpdate?.let { isFloat = it }
                 if (drained.hasData) {
                     decoder.getOutputBuffer(drained.index)?.let { out ->
-                        out.position(drained.offset)
-                        out.limit(drained.offset + drained.size)
-                        accumulator.feed(out, isFloat)
-                    }
-                    val percent = (accumulator.framesProcessed * 100 / totalFrames)
-                        .toInt().coerceIn(0, 100)
-                    if (percent != lastReported) {
-                        lastReported = percent
-                        onProgress(percent / 100f, accumulator.snapshot())
+                        val bytesPerSample = if (isFloat) 4 else 2
+                        val bytesPerFrame = bytesPerSample * channelCount
+                        val bufferFrames = if (bytesPerFrame > 0) drained.size / bytesPerFrame else 0
+                        if (bufferFrames > 0) {
+                            val bufferStartUs = drained.presentationTimeUs
+                            val bufferDurationUs = bufferFrames.toLong() * 1_000_000L / sampleRate
+                            val bufferEndUs = bufferStartUs + bufferDurationUs
+
+                            when {
+                                rangeStartUs > 0L && bufferEndUs <= rangeStartUs -> {
+                                    // 忽略 seek keyframe 之前的 pre-roll 樣本，確保不污染局部起點
+                                }
+                                hasEndLimit && bufferStartUs >= rangeEndUs -> {
+                                    outputDone = true
+                                }
+                                else -> {
+                                    val startFrame = if (rangeStartUs > 0L && bufferStartUs < rangeStartUs) {
+                                        ((rangeStartUs - bufferStartUs) * sampleRate / 1_000_000L)
+                                            .toInt()
+                                            .coerceIn(0, bufferFrames)
+                                    } else {
+                                        0
+                                    }
+                                    val endFrame = if (hasEndLimit && bufferEndUs > rangeEndUs) {
+                                        outputDone = true
+                                        ((rangeEndUs - bufferStartUs) * sampleRate / 1_000_000L)
+                                            .toInt()
+                                            .coerceIn(startFrame, bufferFrames)
+                                    } else {
+                                        bufferFrames
+                                    }
+                                    if (endFrame > startFrame) {
+                                        out.position(drained.offset + startFrame * bytesPerFrame)
+                                        out.limit(drained.offset + endFrame * bytesPerFrame)
+                                        accumulator.feed(out, isFloat)
+                                        val percent = (accumulator.framesProcessed * 100 / totalFrames)
+                                            .toInt().coerceIn(0, 100)
+                                        if (percent != lastReported) {
+                                            lastReported = percent
+                                            onProgress(percent / 100f, accumulator.snapshot())
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if (drained.index >= 0) decoder.releaseOutputBuffer(drained.index, false)
                 if (drained.endOfStream) outputDone = true
             }
 
-            if (!progressed) return accumulator.finish()
+            if (!progressed) {
+                stalls++
+                if (stalls >= MAX_STALLS) return accumulator.finish()
+            } else {
+                stalls = 0
+            }
         }
         return accumulator.finish()
     }

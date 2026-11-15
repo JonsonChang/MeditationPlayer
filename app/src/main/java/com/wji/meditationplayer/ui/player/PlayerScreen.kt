@@ -91,14 +91,17 @@ fun PlayerScreen(
         }
 
         WaveformCanvas(
-            peaks = state.peaks,
+            overviewPeaks = state.overviewPeaks,
+            viewportWaveform = state.viewportWaveform,
             viewport = state.viewport,
             gaps = track?.gaps.orEmpty(),
             originalPositionMs = state.originalPositionMs,
+            isLoadingViewportWaveform = state.isLoadingViewportWaveform,
             onSeekOriginal = viewModel::seekToOriginal,
             onZoom = viewModel::zoomWaveform,
             onZoomEnd = viewModel::endWaveformZoom,
             onPan = viewModel::panWaveform,
+            onPanEnd = viewModel::endWaveformPan,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(140.dp),
