@@ -18,6 +18,7 @@ import com.wji.meditationplayer.playback.MediaSourceBuilder
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -129,6 +130,108 @@ class PlaybackEngineTest {
         // 命中快取就不會解碼，所以完全不會回報進度
         assertEquals("第二次應命中快取而非重新解碼", 0, secondProgressCalls)
         assertArrayEquals("快取內容必須與原本一致", first, second)
+    }
+
+    @Test
+    fun viewportSampledExtractionFollowsLocalEnvelope() = runBlocking {
+        // 60 秒音檔取 45 秒局部區間（12s..57s > 38.4s），應走抽樣路徑並還原該段落振幅包絡。
+        val uri = testFile("viewport-sampled.wav", 60_000)
+        val rangeStartMs = 12_000L
+        val rangeEndMs = 57_000L
+        val rangeDurationSec = 45
+        val peaks = WaveformExtractor.extract(
+            context = context,
+            uri = uri,
+            durationMs = 60_000,
+            startMs = rangeStartMs,
+            endMs = rangeEndMs,
+        ) { _, _ -> }
+        assertNotNull("局部抽樣擷取失敗", peaks)
+        assertEquals(WaveformExtractor.BUCKETS, peaks!!.size)
+
+        fun avgOfOriginalSeconds(fromSec: Int, toSec: Int): Double {
+            val localFrom = fromSec - 12
+            val localTo = toSec - 12
+            val start = WaveformExtractor.BUCKETS * localFrom / rangeDurationSec
+            val end = WaveformExtractor.BUCKETS * localTo / rangeDurationSec
+            return (start until end).map { peaks[it].toInt() }.average()
+        }
+
+        // TestAudio 每 4 秒振幅為 0.9 / 0.25 / 0.7 / 0.1 / 0.85（每 20 秒循環）：
+        // 12-16s (0.1), 16-20s (0.85), 20-24s (0.9), 24-28s (0.25), 28-32s (0.7), 32-36s (0.1)
+        assertTrue("16-20s 應明顯大於 12-16s", avgOfOriginalSeconds(16, 20) > avgOfOriginalSeconds(12, 16) * 2)
+        assertTrue("20-24s 應明顯大於 24-28s", avgOfOriginalSeconds(20, 24) > avgOfOriginalSeconds(24, 28) * 2)
+        assertTrue("28-32s 應明顯大於 32-36s", avgOfOriginalSeconds(28, 32) > avgOfOriginalSeconds(32, 36) * 2)
+        assertTrue("不應有整段為 0 的空洞", peaks.count { it.toInt() == 0 } < peaks.size / 10)
+    }
+
+    @Test
+    fun viewportSequentialExtractionFollowsLocalEnvelopeAndSkipsPrefix() = runBlocking {
+        // 60 秒音檔取 20 秒局部區間（24s..44s <= 38.4s），應走無損循序路徑，
+        // 且必須忽略 24s 之前（20-24s 為 0.9 大音量）的樣本。
+        val uri = testFile("viewport-sequential.wav", 60_000)
+        val rangeStartMs = 24_000L
+        val rangeEndMs = 44_000L
+        val rangeDurationSec = 20
+        val peaks = WaveformExtractor.extract(
+            context = context,
+            uri = uri,
+            durationMs = 60_000,
+            startMs = rangeStartMs,
+            endMs = rangeEndMs,
+        ) { _, _ -> }
+        assertNotNull("局部循序擷取失敗", peaks)
+        assertEquals(WaveformExtractor.BUCKETS, peaks!!.size)
+
+        fun avgOfOriginalSeconds(fromSec: Int, toSec: Int): Double {
+            val localFrom = fromSec - 24
+            val localTo = toSec - 24
+            val start = WaveformExtractor.BUCKETS * localFrom / rangeDurationSec
+            val end = WaveformExtractor.BUCKETS * localTo / rangeDurationSec
+            return (start until end).map { peaks[it].toInt() }.average()
+        }
+
+        // 24-28s (0.25), 28-32s (0.7), 32-36s (0.1), 36-40s (0.85), 40-44s (0.9)
+        assertTrue("28-32s 應明顯大於 24-28s", avgOfOriginalSeconds(28, 32) > avgOfOriginalSeconds(24, 28) * 2)
+        assertTrue("36-40s 應明顯大於 32-36s", avgOfOriginalSeconds(36, 40) > avgOfOriginalSeconds(32, 36) * 2)
+        assertTrue(
+            "24-27s 起點不應殘留 20-24s 的 0.9 高振幅樣本",
+            avgOfOriginalSeconds(24, 27) < Short.MAX_VALUE * 0.4,
+        )
+    }
+
+    @Test
+    fun viewportCacheServesTheSecondLoadWithoutDecodingOrWritingDisk() = runBlocking {
+        val uri = testFile("viewport-cache.wav", 60_000)
+        val repository = WaveformRepository(context)
+        val fileKey = "viewport-cache-probe-key"
+        val overviewCacheFile = File(context.cacheDir, "waveforms/$fileKey.bin")
+        overviewCacheFile.delete()
+
+        var firstProgressCalls = 0
+        val first = repository.loadViewport(
+            fileKey = fileKey,
+            uri = uri,
+            durationMs = 60_000,
+            startMs = 10_000,
+            endMs = 30_000,
+        ) { _, _ -> firstProgressCalls++ }
+        assertNotNull("第一次局部解碼失敗", first)
+        assertTrue("第一次局部解碼應回報進度", firstProgressCalls > 0)
+        assertFalse("局部結果不應寫入磁碟快取", overviewCacheFile.exists())
+
+        var secondProgressCalls = 0
+        val second = repository.loadViewport(
+            fileKey = fileKey,
+            uri = uri,
+            durationMs = 60_000,
+            startMs = 10_000,
+            endMs = 30_000,
+        ) { _, _ -> secondProgressCalls++ }
+        assertNotNull("第二次局部讀取失敗", second)
+        assertEquals("相同局部區間應命中記憶體快取而非重解", 0, secondProgressCalls)
+        assertArrayEquals("記憶體快取內容必須一致", first, second)
+        assertFalse("命中記憶體快取後仍不應寫入磁碟", overviewCacheFile.exists())
     }
 
     @Test

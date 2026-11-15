@@ -17,8 +17,12 @@ import com.wji.meditationplayer.data.db.GapCodec
 import com.wji.meditationplayer.data.db.TrackEntity
 import com.wji.meditationplayer.domain.EffectiveTimeline
 import com.wji.meditationplayer.domain.Gap
+import com.wji.meditationplayer.domain.WaveformSegment
 import com.wji.meditationplayer.domain.WaveformViewport
 import com.wji.meditationplayer.playback.PlayerConnection
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -27,13 +31,18 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 data class PlayerUiState(
     val track: TrackEntity? = null,
-    val peaks: ShortArray? = null,
-    /** null 表示不在解碼中；否則為 0..1 的進度。 */
+    val overviewPeaks: ShortArray? = null,
+    /** 目前可用的局部高解析度波形資料（僅涵蓋其起訖範圍）。 */
+    val viewportWaveform: WaveformSegment? = null,
+    /** null 表示 Waveform Overview 不在解碼中；否則為 0..1 的進度。 */
     val waveformProgress: Float? = null,
+    /** 是否正在背景進行 Waveform Viewport 局部重解。 */
+    val isLoadingViewportWaveform: Boolean = false,
     val positionMs: Long = 0L,
     val isPlaying: Boolean = false,
     val timeline: EffectiveTimeline? = null,
@@ -80,6 +89,10 @@ class PlayerViewModel(
      */
     private var loadedTimeline: EffectiveTimeline? = null
     private var waveformLoadedFor: String? = null
+    private var overviewDecodeJob: Job? = null
+    private var viewportDebounceJob: Job? = null
+    private var viewportDecodeJob: Job? = null
+    private var isWaveformGestureActive: Boolean = false
 
     init {
         observeTrack()
@@ -95,10 +108,12 @@ class PlayerViewModel(
             } else {
                 WaveformViewport.overview(track.durationMs)
             }
+            val viewportWaveform = if (viewport.isZoomed) current.viewportWaveform else null
             _state.value = current.copy(
                 track = track,
                 timeline = timeline,
                 viewport = viewport,
+                viewportWaveform = viewportWaveform,
             )
             loadWaveformIfNeeded(track)
             syncPlaybackIfNeeded(track, timeline)
@@ -127,7 +142,8 @@ class PlayerViewModel(
     private fun loadWaveformIfNeeded(track: TrackEntity) {
         if (waveformLoadedFor == track.fileKey) return
         waveformLoadedFor = track.fileKey
-        viewModelScope.launch {
+        overviewDecodeJob?.cancel()
+        overviewDecodeJob = viewModelScope.launch {
             _state.value = _state.value.copy(waveformProgress = 0f)
             val peaks = waveforms.load(
                 fileKey = track.fileKey,
@@ -137,11 +153,16 @@ class PlayerViewModel(
                 onProgress = { progress, partial ->
                     _state.value = _state.value.copy(
                         waveformProgress = progress,
-                        peaks = partial,
+                        overviewPeaks = partial,
                     )
                 },
             )
-            _state.value = _state.value.copy(peaks = peaks, waveformProgress = null)
+            _state.value = _state.value.copy(overviewPeaks = peaks, waveformProgress = null)
+            // 全覽完成後若目前仍停在放大狀態，自動補解當前 Waveform Viewport。
+            val currentViewport = _state.value.viewport
+            if (peaks != null && currentViewport.isZoomed && !isWaveformGestureActive) {
+                launchViewportDecode(track, currentViewport)
+            }
         }
     }
 
@@ -208,27 +229,143 @@ class PlayerViewModel(
     }
 
     fun zoomWaveform(scaleDelta: Float, anchorRatio: Float) {
-        _state.value = _state.value.copy(
-            viewport = _state.value.viewport.zoom(scaleDelta, anchorRatio),
-        )
+        isWaveformGestureActive = true
+        cancelViewportDecode()
+        val nextViewport = _state.value.viewport.zoom(scaleDelta, anchorRatio)
+        updateViewportForGesture(nextViewport)
     }
 
     fun endWaveformZoom() {
-        _state.value = _state.value.copy(
-            viewport = _state.value.viewport.snapIfNearOverview(),
-        )
+        isWaveformGestureActive = false
+        val snapped = _state.value.viewport.snapIfNearOverview()
+        if (!snapped.isZoomed) {
+            resetToOverviewState(snapped)
+        } else {
+            updateViewportForGesture(snapped)
+            scheduleViewportDecode()
+        }
     }
 
     fun panWaveform(deltaMs: Long) {
-        _state.value = _state.value.copy(
-            viewport = _state.value.viewport.panByMs(deltaMs),
-        )
+        isWaveformGestureActive = true
+        cancelViewportDecode()
+        val nextViewport = _state.value.viewport.panByMs(deltaMs)
+        updateViewportForGesture(nextViewport)
+    }
+
+    fun endWaveformPan() {
+        isWaveformGestureActive = false
+        if (_state.value.viewport.isZoomed) {
+            scheduleViewportDecode()
+        } else {
+            resetToOverviewState(_state.value.viewport)
+        }
     }
 
     fun resetWaveformZoom() {
+        isWaveformGestureActive = false
+        resetToOverviewState(_state.value.viewport.resetToOverview())
+    }
+
+    private fun updateViewportForGesture(nextViewport: WaveformViewport) {
+        val track = _state.value.track
+        val bestCached = if (track != null && nextViewport.isZoomed) {
+            waveforms.findBestCachedSegment(track.fileKey, nextViewport.startMs, nextViewport.endMs)
+        } else {
+            null
+        }
         _state.value = _state.value.copy(
-            viewport = _state.value.viewport.resetToOverview(),
+            viewport = nextViewport,
+            viewportWaveform = bestCached,
         )
+    }
+
+    private fun resetToOverviewState(overviewViewport: WaveformViewport) {
+        cancelViewportDecode()
+        _state.value = _state.value.copy(
+            viewport = overviewViewport,
+            viewportWaveform = null,
+            isLoadingViewportWaveform = false,
+        )
+    }
+
+    private fun cancelViewportDecode() {
+        viewportDebounceJob?.cancel()
+        viewportDebounceJob = null
+        // 保留已取消的 Job 參照，讓下次啟動時能以 cancelAndJoin 確保舊解碼器已釋放。
+        viewportDecodeJob?.cancel()
+        if (_state.value.isLoadingViewportWaveform) {
+            _state.value = _state.value.copy(isLoadingViewportWaveform = false)
+        }
+    }
+
+    private fun scheduleViewportDecode() {
+        viewportDebounceJob?.cancel()
+        viewportDebounceJob = viewModelScope.launch {
+            delay(VIEWPORT_DECODE_DEBOUNCE_MS)
+            if (isWaveformGestureActive) return@launch
+            // 同一時間最多只執行一項波形解碼任務，首次全覽尚未完成前不啟動局部重解。
+            if (overviewDecodeJob?.isActive == true) return@launch
+            val track = _state.value.track ?: return@launch
+            val targetViewport = _state.value.viewport
+            if (!targetViewport.isZoomed) return@launch
+            launchViewportDecode(track, targetViewport)
+        }
+    }
+
+    private fun launchViewportDecode(track: TrackEntity, targetViewport: WaveformViewport) {
+        if (!targetViewport.isZoomed || overviewDecodeJob?.isActive == true) return
+
+        // 若記憶體快取已完全吻合此視窗，直接套用且不顯示載入指示。
+        waveforms.getCachedViewport(track.fileKey, targetViewport.startMs, targetViewport.endMs)?.let { cached ->
+            if (_state.value.viewport == targetViewport) {
+                _state.value = _state.value.copy(
+                    viewportWaveform = WaveformSegment(targetViewport.startMs, targetViewport.endMs, cached),
+                    isLoadingViewportWaveform = false,
+                )
+            }
+            return
+        }
+
+        val previousJob = viewportDecodeJob
+        lateinit var currentJob: Job
+        currentJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            previousJob?.cancelAndJoin()
+            if (!isActive || overviewDecodeJob?.isActive == true) return@launch
+            val latestViewport = _state.value.viewport
+            if (latestViewport != targetViewport || !latestViewport.isZoomed || isWaveformGestureActive) {
+                return@launch
+            }
+
+            _state.value = _state.value.copy(isLoadingViewportWaveform = true)
+            try {
+                val peaks = waveforms.loadViewport(
+                    fileKey = track.fileKey,
+                    uri = track.uri.toUri(),
+                    durationMs = track.durationMs,
+                    startMs = targetViewport.startMs,
+                    endMs = targetViewport.endMs,
+                )
+                if (isActive && peaks != null) {
+                    val current = _state.value.viewport
+                    if (current.isZoomed) {
+                        val best = waveforms.findBestCachedSegment(
+                            fileKey = track.fileKey,
+                            startMs = current.startMs,
+                            endMs = current.endMs,
+                        )
+                        _state.value = _state.value.copy(viewportWaveform = best)
+                    }
+                }
+            } finally {
+                // 只在自己仍是當前任務時才清除旗標，避免舊任務收尾覆蓋新任務的載入狀態。
+                if (viewportDecodeJob === currentJob) {
+                    _state.value = _state.value.copy(isLoadingViewportWaveform = false)
+                }
+            }
+        }
+        viewportDecodeJob = currentJob
+        currentJob.start()
     }
 
     fun skipBy(deltaMs: Long) {
@@ -287,5 +424,6 @@ class PlayerViewModel(
 
     private companion object {
         const val POSITION_POLL_MS = 200L
+        const val VIEWPORT_DECODE_DEBOUNCE_MS = 300L
     }
 }
