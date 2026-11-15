@@ -17,6 +17,7 @@ import com.wji.meditationplayer.data.db.GapCodec
 import com.wji.meditationplayer.data.db.TrackEntity
 import com.wji.meditationplayer.domain.EffectiveTimeline
 import com.wji.meditationplayer.domain.Gap
+import com.wji.meditationplayer.domain.WaveformViewport
 import com.wji.meditationplayer.playback.PlayerConnection
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +37,7 @@ data class PlayerUiState(
     val positionMs: Long = 0L,
     val isPlaying: Boolean = false,
     val timeline: EffectiveTimeline? = null,
+    val viewport: WaveformViewport = WaveformViewport.overview(0L),
 ) {
     val totalDurationMs: Long get() = timeline?.totalDurationMs ?: 0L
     val originalPositionMs: Long get() = timeline?.toOriginal(positionMs) ?: 0L
@@ -87,7 +89,17 @@ class PlayerViewModel(
     private fun observeTrack() = viewModelScope.launch {
         tracks.observeTrack(fileKey).filterNotNull().collect { track ->
             val timeline = track.toTimeline()
-            _state.value = _state.value.copy(track = track, timeline = timeline)
+            val current = _state.value
+            val viewport = if (current.viewport.durationMs == track.durationMs) {
+                current.viewport
+            } else {
+                WaveformViewport.overview(track.durationMs)
+            }
+            _state.value = current.copy(
+                track = track,
+                timeline = timeline,
+                viewport = viewport,
+            )
             loadWaveformIfNeeded(track)
             syncPlaybackIfNeeded(track, timeline)
         }
@@ -193,6 +205,30 @@ class PlayerViewModel(
     fun seekToOriginal(originalMs: Long) {
         val timeline = _state.value.timeline ?: return
         connection.controller?.seekTo(timeline.toEffective(originalMs))
+    }
+
+    fun zoomWaveform(scaleDelta: Float, anchorRatio: Float) {
+        _state.value = _state.value.copy(
+            viewport = _state.value.viewport.zoom(scaleDelta, anchorRatio),
+        )
+    }
+
+    fun endWaveformZoom() {
+        _state.value = _state.value.copy(
+            viewport = _state.value.viewport.snapIfNearOverview(),
+        )
+    }
+
+    fun panWaveform(deltaMs: Long) {
+        _state.value = _state.value.copy(
+            viewport = _state.value.viewport.panByMs(deltaMs),
+        )
+    }
+
+    fun resetWaveformZoom() {
+        _state.value = _state.value.copy(
+            viewport = _state.value.viewport.resetToOverview(),
+        )
     }
 
     fun skipBy(deltaMs: Long) {

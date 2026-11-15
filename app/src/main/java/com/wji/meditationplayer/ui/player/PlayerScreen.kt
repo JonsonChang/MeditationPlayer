@@ -92,14 +92,38 @@ fun PlayerScreen(
 
         WaveformCanvas(
             peaks = state.peaks,
-            durationMs = track?.durationMs ?: 0L,
+            viewport = state.viewport,
             gaps = track?.gaps.orEmpty(),
             originalPositionMs = state.originalPositionMs,
             onSeekOriginal = viewModel::seekToOriginal,
+            onZoom = viewModel::zoomWaveform,
+            onZoomEnd = viewModel::endWaveformZoom,
+            onPan = viewModel::panWaveform,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(140.dp),
         )
+
+        if (state.viewport.isZoomed) {
+            WaveformTimeRuler(
+                viewport = state.viewport,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(24.dp),
+            )
+            WaveformOverviewStrip(
+                viewport = state.viewport,
+                originalPositionMs = state.originalPositionMs,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(8.dp),
+            )
+            // 置於波形下方，避免進入放大狀態時上方出現元件導致手勢進行中的波形向下跳動。
+            WaveformViewportHeader(
+                viewport = state.viewport,
+                onResetZoom = viewModel::resetWaveformZoom,
+            )
+        }
 
         TotalTimelineBar(
             timeline = state.timeline,
